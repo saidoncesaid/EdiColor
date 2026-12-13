@@ -6,6 +6,9 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
+import pixels
+from postprocess import refine
+
 AB_SCALE = 128.0
 MODEL = Path(__file__).resolve().parent / "model" / "edicolor-rt.onnx"
 
@@ -19,14 +22,19 @@ class OnnxPredictor:
             ort.preload_dlls()
         options = ort.SessionOptions()
         options.intra_op_num_threads = threads
-        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
-        self.session = ort.InferenceSession(str(path), sess_options=options, providers=[provider])
+        if device == "cuda":
+            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        providers = [(provider, {"use_tf32": "0"})] if device == "cuda" else [provider]
+        self.session = ort.InferenceSession(str(path), sess_options=options, providers=providers)
         if self.session.get_providers()[0] != provider:
             raise RuntimeError(f"ONNX Runtime could not initialize {provider}.")
         self.input_name = self.session.get_inputs()[0].name
+        self.has_coarse = any(output.name == "ab_coarse" for output in self.session.get_outputs())
+        self.outputs = ["ab", "ab_coarse"] if self.has_coarse else None
 
     def __call__(self, inputs):
-        return self.session.run(None, {self.input_name: inputs})[0]
+        outputs = self.session.run(self.outputs, {self.input_name: inputs})
+        return outputs if self.has_coarse else outputs[0]
 
 
 def load_predictor(path, device, threads):
@@ -40,6 +48,7 @@ class Colorizer:
             raise ValueError("The internal size must be positive.")
         self.predictor = predictor
         self.internal_size = internal_size
+        self.has_coarse = getattr(predictor, "has_coarse", False)
         ramp = np.arange(256, dtype=np.uint8)[None, :]
         neutral_rgb = cv2.cvtColor(ramp, cv2.COLOR_GRAY2RGB)
         self.gray_to_lightness = cv2.extractChannel(cv2.cvtColor(neutral_rgb, cv2.COLOR_RGB2LAB), 0)
@@ -57,7 +66,14 @@ class Colorizer:
         small_l = cv2.resize(
             lightness, (small_width, small_height), interpolation=interpolation
         ).astype(np.float32)
+        if self.has_coarse:
+            small_l /= 255.0
+            features = np.zeros((1, 4, small_height, small_width), dtype=np.float32)
+            features[0, 0] = small_l
+            return features, lightness, (small_width, small_height)
+
         small_l *= 1.0 / 255.0
+        # Older graphs also accept input already padded by the caller.
         padded_height = (small_height + 31) // 32 * 32
         padded_width = (small_width + 31) // 32 * 32
         features = np.zeros((1, 4, padded_height, padded_width), dtype=np.float32)
@@ -81,6 +97,28 @@ class Colorizer:
         cv2.mixChannels([lightness, ab], [lab], [0, 0, 1, 1, 2, 2])
         return cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
 
+    @staticmethod
+    def postprocess(prediction, features):
+        fine, coarse = (np.multiply(ab[0].transpose(1, 2, 0), AB_SCALE, order="C")
+                        for ab in prediction)
+        return refine(features[0, 0] * 100.0, fine, coarse)
+
+    @staticmethod
+    def render_lab(ab, lightness):
+        if pixels.supported(lightness, ab) and lightness.dtype == np.uint8:
+            return pixels.render(lightness, ab)
+        height, width = lightness.shape
+        if ab.shape[:2] != lightness.shape:
+            ab = cv2.resize(ab, (width, height), interpolation=cv2.INTER_LINEAR)
+        lab = np.empty((height, width, 3), dtype=np.float32)
+        lab[..., 0] = (lightness.astype(np.float32) / 255.0) * 100.0
+        lab[..., 1:] = ab
+        rgb = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+        return cv2.convertScaleAbs(rgb, alpha=255.0)
+
     def __call__(self, frame):
         features, lightness, small_size = self.prepare(frame)
-        return self.render(self.predictor(features), lightness, small_size)
+        prediction = self.predictor(features)
+        if self.has_coarse:
+            return self.render_lab(self.postprocess(prediction, features), lightness)
+        return self.render(prediction, lightness, small_size)

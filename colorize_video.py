@@ -33,19 +33,19 @@ class TemporalFilter:
         if method == "motion":
             self.flow = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
 
-    def update(self, prediction, features, size):
+    def update(self, prediction, features, size, scale=2):
         self.cut = False
         self.legacy_reset = False
         if self.method == "raw":
             return prediction
         if self.method == "ema":
-            result = prediction if self.previous_ab is None else cv2.addWeighted(
-                prediction[0], 0.30, self.previous_ab[0], 0.70, 0
-            )[None]
+            result = prediction
+            if self.previous_ab is not None and self.previous_ab.shape == prediction.shape:
+                result = cv2.addWeighted(prediction[0], 0.30, self.previous_ab[0], 0.70, 0)[None]
             self.previous_ab = result
             return result
 
-        guide = luminance_guide(features, size)
+        guide = luminance_guide(features, size, scale)
         height, width = guide.shape
         current = prediction[0, :, :height, :width].transpose(1, 2, 0)
         if self.previous_l is None or self.previous_l.shape != guide.shape:
@@ -65,7 +65,7 @@ class TemporalFilter:
             result = current if self.cut else self.blend(current, guide, difference)
 
         self.previous_ab, self.previous_l = result, guide
-        # Put the filtered chroma region back into the ONNX output.
+        # Keep the original grid shape when the caller passes padded chroma.
         if result is not current:
             output = prediction.copy()
             output[0, :, :height, :width] = result.transpose(2, 0, 1)
@@ -97,10 +97,23 @@ class VideoColorizer(Colorizer):
         super().__init__(predictor, internal_size)
         self.temporal = TemporalFilter(method, detector)
 
+    def predict(self, prepared):
+        features, lightness, size = prepared
+        return self.predictor(features), features, lightness, size
+
+    def filter_frame(self, predicted):
+        prediction, features, lightness, size = predicted
+        if self.has_coarse:
+            ab = self.postprocess(prediction, features)
+            filtered = self.temporal.update(ab.transpose(2, 0, 1)[None], features, size, scale=1)
+            return filtered[0].transpose(1, 2, 0), lightness
+        return self.temporal.update(prediction, features, size), lightness, size
+
+    def finish(self, filtered):
+        return self.render_lab(*filtered) if self.has_coarse else self.render(*filtered)
+
     def __call__(self, frame):
-        features, lightness, size = self.prepare(frame)
-        ab = self.temporal.update(self.predictor(features), features, size)
-        return self.render(ab, lightness, size)
+        return self.finish(self.filter_frame(self.predict(self.prepare(frame))))
 
 
 def main():

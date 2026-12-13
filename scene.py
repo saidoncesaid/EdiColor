@@ -8,10 +8,12 @@ import numpy as np
 DETECTORS = ("legacy", "structure")
 
 
-def luminance_guide(features, size):
+def luminance_guide(features, size, scale=2):
     width, height = size
-    small = cv2.resize(features[0, 0, :height, :width], ((width + 1) // 2, (height + 1) // 2),
-                       interpolation=cv2.INTER_AREA)
+    small = features[0, 0, :height, :width]
+    if scale != 1:
+        small = cv2.resize(small, ((width + scale - 1) // scale, (height + scale - 1) // scale),
+                           interpolation=cv2.INTER_AREA)
     return cv2.convertScaleAbs(small, alpha=255)
 
 

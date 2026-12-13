@@ -1,5 +1,8 @@
 """FFmpeg probing, frame streaming, and MP4 encoding."""
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from fractions import Fraction
 import json
 import subprocess
@@ -9,7 +12,6 @@ import numpy as np
 
 def ffmpeg():
     return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin"]
-
 
 
 def video_info(source):
@@ -55,21 +57,15 @@ def colorize_video(source, output, colorizer, audio_codec):
         "-framerate", rate, "-i", "pipe:0", "-i", str(source),
         "-map", "0:v:0", "-map", "1:a?", "-map_metadata", "1", "-map_chapters", "1",
         "-filter_threads", "2", "-vf", f"setsar={sar.replace(':', '/')}:max=10000",
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-threads", "2",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-threads", "6",
         "-pix_fmt", pixel_format, "-c:a", audio_codec, str(output),
     ]
-    frame_bytes = width * height
     frames = 0
     with subprocess.Popen(decode, stdout=subprocess.PIPE) as reader:
         try:
             with subprocess.Popen(encode, stdin=subprocess.PIPE) as writer:
                 try:
-                    while raw := reader.stdout.read(frame_bytes):
-                        if len(raw) != frame_bytes:
-                            raise RuntimeError("FFmpeg returned an incomplete grayscale frame.")
-                        frame = np.frombuffer(raw, dtype=np.uint8).reshape(height, width)
-                        writer.stdin.write(colorizer(frame).tobytes())
-                        frames += 1
+                    frames = stream_frames(reader.stdout, writer.stdin, width, height, colorizer)
                     if reader.wait() != 0 or frames == 0:
                         raise RuntimeError("FFmpeg could not decode video frames from the input.")
                     writer.stdin.close()
@@ -85,3 +81,38 @@ def colorize_video(source, output, colorizer, audio_codec):
                 reader.wait()
     return frames, f"{frames} frames, {width}×{height}, {rate} fps"
 
+
+def stream_frames(source, target, width, height, colorizer):
+    # Single consumer per stage keeps the temporal state and encoder in frame order.
+    # Only a bounded number of frames may be in flight, even for long videos.
+    stages = ((colorizer.prepare, colorizer.predict, colorizer.filter_frame, colorizer.finish)
+              if hasattr(colorizer, "filter_frame") else (colorizer,))
+    pending = deque()
+    count = 0
+
+    def apply(stage, previous):
+        return stage(previous.result())
+
+    def write_next():
+        rgb = np.ascontiguousarray(pending.popleft().result())
+        target.write(memoryview(rgb).cast("B"))
+
+    with ExitStack() as stack:
+        pools = [stack.enter_context(ThreadPoolExecutor(1)) for _ in stages]
+        while True:
+            frame = np.empty((height, width), np.uint8)
+            size = source.readinto(frame)
+            if not size:
+                break
+            if size != frame.size:
+                raise RuntimeError("FFmpeg returned an incomplete grayscale frame.")
+            future = pools[0].submit(stages[0], frame)
+            for pool, stage in zip(pools[1:], stages[1:]):
+                future = pool.submit(apply, stage, future)
+            pending.append(future)
+            count += 1
+            if len(pending) >= len(stages) + 2:
+                write_next()
+        while pending:
+            write_next()
+    return count
